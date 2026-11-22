@@ -15,6 +15,12 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { GraphCanvas } from "@/components/simulator/GraphCanvas.jsx";
+import { computeLayoutPositions } from "@/components/simulator/layout.js";
+import {
+  addStructuralEdge,
+  addStructuralNode,
+  reconcileLiveGraphEdit,
+} from "@/simulation/graph-editing.js";
 import { HistoryCharts } from "@/components/simulator/HistoryCharts.jsx";
 import {
   SIMPLE_PATH_LIMIT,
@@ -151,9 +157,17 @@ export function Simulator() {
   const [adaptationCheckpoint, setAdaptationCheckpoint] = useState(null);
   const [notice, setNotice] = useState("");
   const [damageMode, setDamageMode] = useState(false);
+  const [nodePositions, setNodePositions] = useState({});
+  const [layoutEpoch, setLayoutEpoch] = useState(0);
+  const [connectFromNodeId, setConnectFromNodeId] = useState(null);
+  const [edgeWeightDraft, setEdgeWeightDraft] = useState(0.3);
+  const [newNodeIdDraft, setNewNodeIdDraft] = useState("");
   const phase = WORKFLOW_LABEL[workflowStep];
   const eventSeq = useRef(1);
   const lastPlasticityRouteRef = useRef(null);
+  const pathWalkBusyRef = useRef(false);
+  const isPausedRef = useRef(isPaused);
+  isPausedRef.current = isPaused;
   const hasTraumaPreset = Boolean(graph.getEdge("B-C")?.active);
   const allNodes = [...graph.nodes.values()];
   const allEdges = [...graph.edges.values()];
@@ -205,18 +219,24 @@ export function Simulator() {
           plasticityDamageFreeRouting,
           source,
           target,
+          nodePositions,
+          layoutEpoch,
+          connectFromNodeId,
         },
       ].slice(-20),
     );
   }, [
     adaptationCheckpoint,
+    connectFromNodeId,
     plasticityDamageFreeRouting,
     analysisReport,
     events,
     graph,
     history,
     iteration,
+    layoutEpoch,
     networkSize,
+    nodePositions,
     pathPreview,
     referenceGraphJson,
     source,
@@ -247,6 +267,9 @@ export function Simulator() {
     setNotice("");
     setWorkflowStep(WORKFLOW.baseline);
     setDamageMode(false);
+    setNodePositions({});
+    setLayoutEpoch((value) => value + 1);
+    setConnectFromNodeId(null);
     setEvents([
       {
         id: eventSeq.current++,
@@ -323,13 +346,214 @@ export function Simulator() {
     );
   };
 
+  const pauseForLiveEdit = useCallback(() => {
+    if (isRunning && !isPaused) {
+      setIsPaused(true);
+      pushEvent({
+        title: "PLASTICITY · PAUSED",
+        detail: "Paused for live graph change.",
+        tone: "adapted",
+      });
+    }
+  }, [isPaused, isRunning, pushEvent]);
+
+  const finishGraphUpdate = useCallback(
+    (nextGraph, { title, detail, tone = "normal", structural = false, nextPositions = null }) => {
+      const live = workflowStep === WORKFLOW.adapting && (isRunning || isPaused);
+      if (structural || live) {
+        const reconciled = reconcileLiveGraphEdit(nextGraph, source, target, {
+          damageFreeRouting: plasticityDamageFreeRouting,
+        });
+        if (reconciled.haltAdaptation) {
+          setIsRunning(false);
+          setIsPaused(false);
+          setWorkflowStep(WORKFLOW.damaged);
+          setNotice(reconciled.notice);
+        } else if (live) {
+          setNotice("");
+        }
+        if (structural) {
+          setAnalysisReport(null);
+          setPathPreview(null);
+          setAdaptationCheckpoint(null);
+          lastPlasticityRouteRef.current = null;
+        }
+      }
+      setGraph(nextGraph);
+      if (nextPositions) setNodePositions(nextPositions);
+      record(nextGraph, iteration, phase, title, detail, tone);
+    },
+    [
+      iteration,
+      phase,
+      plasticityDamageFreeRouting,
+      record,
+      source,
+      target,
+      workflowStep,
+      isPaused,
+      isRunning,
+    ],
+  );
+
+  const mutateGraph = useCallback(
+    (mutate, meta) => {
+      if (busy) pauseForLiveEdit();
+      try {
+        const nextGraph = graph.clone();
+        const sideEffects = mutate(nextGraph) ?? {};
+        validateGraphIntegrity(nextGraph);
+        saveUndo();
+        finishGraphUpdate(nextGraph, {
+          ...meta,
+          nextPositions: sideEffects.nodePositions,
+        });
+        return true;
+      } catch (error) {
+        setNotice(error.message);
+        return false;
+      }
+    },
+    [busy, finishGraphUpdate, graph, pauseForLiveEdit, saveUndo],
+  );
+
+  const handleNodePositionChange = useCallback((id, position) => {
+    setNodePositions((previous) => {
+      if (previous[id]?.x === position.x && previous[id]?.y === position.y) return previous;
+      return { ...previous, [id]: position };
+    });
+  }, []);
+
+  const addGraphNode = () => {
+    if (busy) pauseForLiveEdit();
+    const layout = computeLayoutPositions(graph, source, target);
+    const anchorId = selected?.type === "node" ? selected.id : source;
+    const anchor = nodePositions[anchorId] ?? layout[anchorId] ?? { x: 320, y: 200 };
+    let createdId = "";
+    const ok = mutateGraph(
+      (next) => {
+        createdId = addStructuralNode(next, {
+          id: newNodeIdDraft.trim() || undefined,
+          sourceId: source,
+          targetId: target,
+        });
+        return {
+          nodePositions: { ...nodePositions, [createdId]: { x: anchor.x + 72, y: anchor.y + 36 } },
+        };
+      },
+      {
+        title: "GRAPH · NODE ADDED",
+        detail: `Node ${createdId || "new"} added to the live network.`,
+        tone: "normal",
+        structural: true,
+      },
+    );
+    if (ok && createdId) {
+      setSelected({ type: "node", id: createdId });
+      setNewNodeIdDraft("");
+    }
+  };
+
+  const removeSelectedGraphElement = () => {
+    if (!selected?.id) return;
+    if (selected.type === "node") {
+      if (selected.id === source || selected.id === target) {
+        setNotice("Cannot remove the configured source or target node.");
+        return;
+      }
+      const id = selected.id;
+      const removedId = id;
+      mutateGraph(
+        (next) => {
+          next.deleteNodeStructural(removedId);
+          const nextPositions = { ...nodePositions };
+          delete nextPositions[removedId];
+          const fallback = [...next.nodes.keys()][0];
+          if (fallback) queueMicrotask(() => setSelected({ type: "node", id: fallback }));
+          return { nodePositions: nextPositions };
+        },
+        {
+          title: "GRAPH · NODE REMOVED",
+          detail: `Node ${id} and incident connections removed.`,
+          tone: "damage",
+          structural: true,
+        },
+      );
+      return;
+    }
+    const id = selected.id;
+    mutateGraph(
+      (next) => {
+        next.deleteEdgeStructural(id);
+      },
+      {
+        title: "GRAPH · EDGE REMOVED",
+        detail: `Connection ${id} removed.`,
+        tone: "damage",
+        structural: true,
+      },
+    );
+  };
+
+  const beginConnectFromSelected = () => {
+    if (selected?.type !== "node") {
+      setNotice("Select a source node on the graph before connecting.");
+      return;
+    }
+    setConnectFromNodeId(selected.id);
+    setNotice(`Choose a target node to connect from ${selected.id}.`);
+  };
+
+  const resetManualLayout = () => {
+    saveUndo();
+    setNodePositions({});
+    setLayoutEpoch((value) => value + 1);
+    setNotice("Automatic layout restored.");
+    pushEvent({
+      title: "GRAPH · LAYOUT RESET",
+      detail: "Manual positions cleared; automatic layout restored.",
+      tone: "normal",
+    });
+  };
+
+  const applyEdgeWeightDraft = () => {
+    if (selected?.type !== "edge") {
+      setNotice("Select a connection to edit its weight.");
+      return;
+    }
+    const weight = Number(edgeWeightDraft);
+    if (!Number.isFinite(weight) || weight < 0 || weight > 1) {
+      setNotice("Weight must be between 0 and 1.");
+      return;
+    }
+    const id = selected.id;
+    mutateGraph(
+      (next) => {
+        next.updateEdgeWeight(id, weight);
+        if (weight > 0) {
+          const edge = next.getEdge(id);
+          edge.active = true;
+          edge.damageSeverity = 0;
+        }
+      },
+      {
+        title: "GRAPH · WEIGHT UPDATED",
+        detail: `${id} weight set to ${weight.toFixed(2)}.`,
+        tone: "adapted",
+        structural: true,
+      },
+    );
+  };
+
   const applyDamage = () => {
     if (!canApplyDamage(workflowStep, busy)) return;
     if (severity <= 0) {
       setNotice("Damage severity must be greater than 0%.");
       return;
     }
+      const liveAdaptation = workflowStep === WORKFLOW.adapting && (isRunning || isPaused);
     try {
+      pauseForLiveEdit();
       const nextGraph = graph.clone();
       if (damageType === "edge") applyEdgeDamage(nextGraph, selectedId, severity);
       else applyNodeDamage(nextGraph, selectedId, severity);
@@ -340,12 +564,36 @@ export function Simulator() {
       setAnalysisReport(null);
       setAdaptationCheckpoint(null);
       lastPlasticityRouteRef.current = null;
+      const subject = damageType === "edge" ? `EDGE ${selectedId}` : `NODE ${selectedId}`;
+      if (liveAdaptation) {
+        const reconciled = reconcileLiveGraphEdit(nextGraph, source, target, {
+          damageFreeRouting: plasticityDamageFreeRouting,
+        });
+        if (reconciled.haltAdaptation) {
+          setIsRunning(false);
+          setIsPaused(false);
+          setWorkflowStep(WORKFLOW.damaged);
+          setNotice(reconciled.notice);
+        } else {
+          setNotice("");
+        }
+        record(
+          nextGraph,
+          iteration,
+          WORKFLOW_LABEL[WORKFLOW.adapting],
+          `${subject} · ${severity}% DAMAGE APPLIED (LIVE)`,
+          damageType === "edge"
+            ? `Effective connection weight ${nextGraph.getEdge(selectedId).weight.toFixed(2)}`
+            : `Remaining capacity ${nextGraph.getNode(selectedId).capacity.toFixed(2)}`,
+          "damage",
+        );
+        return;
+      }
       setIteration(0);
       setIsRunning(false);
       setIsPaused(false);
       setNotice("");
       setWorkflowStep(WORKFLOW.damaged);
-      const subject = damageType === "edge" ? `EDGE ${selectedId}` : `NODE ${selectedId}`;
       record(
         nextGraph,
         0,
@@ -363,7 +611,9 @@ export function Simulator() {
 
   const restoreSelected = () => {
     if (!canRestore(workflowStep, busy)) return;
+    const liveAdaptation = workflowStep === WORKFLOW.adapting && (isRunning || isPaused);
     try {
+      pauseForLiveEdit();
       const nextGraph = graph.clone();
       if (damageType === "edge") restoreEdge(nextGraph, selectedId);
       else restoreNode(nextGraph, selectedId);
@@ -372,6 +622,30 @@ export function Simulator() {
       setGraph(nextGraph);
       setPathPreview(null);
       setAnalysisReport(null);
+      if (liveAdaptation) {
+        const reconciled = reconcileLiveGraphEdit(nextGraph, source, target, {
+          damageFreeRouting: plasticityDamageFreeRouting,
+        });
+        if (reconciled.haltAdaptation) {
+          setIsRunning(false);
+          setIsPaused(false);
+          setWorkflowStep(WORKFLOW.damaged);
+          setNotice(reconciled.notice);
+        } else {
+          setNotice("");
+        }
+        record(
+          nextGraph,
+          iteration,
+          WORKFLOW_LABEL[WORKFLOW.adapting],
+          `${damageType.toUpperCase()} ${selectedId} · RESTORED (LIVE)`,
+          networkHasDamage(nextGraph)
+            ? "Damage remains on other elements · routes recalculated"
+            : "Connectivity restored · routes recalculated",
+          "normal",
+        );
+        return;
+      }
       setNotice("");
       setWorkflowStep(resolveWorkflowAfterRestore(nextGraph, iteration));
       record(
@@ -455,6 +729,7 @@ export function Simulator() {
     }
     validateGraphIntegrity(nextGraph);
     const nextIteration = iteration + 1;
+    pathWalkBusyRef.current = true;
     setGraph(nextGraph);
     setIteration(nextIteration);
     const changed = step.changes
@@ -494,6 +769,15 @@ export function Simulator() {
     source,
     target,
   ]);
+
+  const handlePathWalkComplete = useCallback(({ reachable } = {}) => {
+    pathWalkBusyRef.current = false;
+    if (reachable === false && isRunning && !isPausedRef.current) {
+      setNotice("Selected route is unreachable with current damage constraints.");
+      setIsRunning(false);
+      setWorkflowStep(WORKFLOW.analysed);
+    }
+  }, [isRunning]);
 
   const commitAnalysis = useCallback(
     (report, { recordEvent = true } = {}) => {
@@ -545,6 +829,7 @@ export function Simulator() {
       setIteration(0);
       setNotice("");
       setWorkflowStep(WORKFLOW.adapting);
+      pathWalkBusyRef.current = true;
       setIsRunning(true);
       setIsPaused(false);
       const forcedNote = prep.forced
@@ -608,7 +893,10 @@ export function Simulator() {
 
   useEffect(() => {
     if (!isRunning || isPaused) return undefined;
-    const timer = window.setInterval(runPlasticityTick, ADAPTATION_TICK_MS);
+    const timer = window.setInterval(() => {
+      if (pathWalkBusyRef.current) return;
+      runPlasticityTick();
+    }, ADAPTATION_TICK_MS);
     return () => window.clearInterval(timer);
   }, [isPaused, isRunning, runPlasticityTick]);
 
@@ -630,6 +918,9 @@ export function Simulator() {
     setAnalysisReport(previous.analysisReport ?? null);
     setAdaptationCheckpoint(previous.adaptationCheckpoint ?? null);
     setPlasticityDamageFreeRouting(previous.plasticityDamageFreeRouting ?? false);
+    setNodePositions(previous.nodePositions ?? {});
+    setLayoutEpoch(previous.layoutEpoch ?? layoutEpoch);
+    setConnectFromNodeId(previous.connectFromNodeId ?? null);
     lastPlasticityRouteRef.current = null;
     setUndoStack((stack) => stack.slice(0, -1));
     setNotice("");
@@ -637,12 +928,42 @@ export function Simulator() {
     setIsPaused(false);
   };
 
-  const onSelect = useCallback((item) => {
-    setSelected(item);
-    setDamageType(item.type === "edge" ? "edge" : "node");
-    if (!busy) setDamageMode(true);
-    setNotice("");
-  }, [busy]);
+  const onSelect = useCallback(
+    (item) => {
+      if (connectFromNodeId && item.type === "node") {
+        if (item.id === connectFromNodeId) {
+          setNotice("Select a different target node.");
+          return;
+        }
+        const from = connectFromNodeId;
+        const to = item.id;
+        setConnectFromNodeId(null);
+        let edgeId = "";
+        const ok = mutateGraph(
+          (next) => {
+            edgeId = addStructuralEdge(next, from, to, { weight: edgeWeightDraft });
+          },
+          {
+            title: "GRAPH · EDGE ADDED",
+            detail: `Connection ${from} ↔ ${to} created.`,
+            tone: "normal",
+            structural: true,
+          },
+        );
+        if (ok && edgeId) setSelected({ type: "edge", id: edgeId });
+        else setSelected(item);
+        setDamageType(ok && edgeId ? "edge" : "node");
+        setNotice("");
+        return;
+      }
+      setSelected(item);
+      setDamageType(item.type === "edge" ? "edge" : "node");
+      if (item.type === "edge") setEdgeWeightDraft(graph.getEdge(item.id)?.weight ?? 0.3);
+      if (!busy) setDamageMode(true);
+      setNotice("");
+    },
+    [busy, connectFromNodeId, edgeWeightDraft, graph, mutateGraph],
+  );
 
   const chartHistory = useMemo(
     () =>
@@ -672,6 +993,14 @@ export function Simulator() {
   }, [history, referenceGraph, simulationView.paths.current.edgeIds, source, target]);
   const routeEdgeIds = simulationView.paths.current.edgeIds;
   const highlightPath = simulationView.paths.current.path;
+  const pathPresentationToken = useMemo(() => {
+    if (!isRunning || !routeEdgeIds?.length) return "";
+    return `${iteration}|${routeEdgeIds.join(",")}|${plasticityDamageFreeRouting ? 1 : 0}`;
+  }, [isRunning, iteration, routeEdgeIds, plasticityDamageFreeRouting]);
+
+  useEffect(() => {
+    if (!isRunning) pathWalkBusyRef.current = false;
+  }, [isRunning]);
   const baselineEdgeIds = simulationView.paths.baseline.edgeIds;
   const performancePercent = metrics.performance * 100;
   const strengthenedEdges = allEdges.filter(
@@ -1023,6 +1352,135 @@ export function Simulator() {
             >
               <ScanEye size={14} /> ANALYSE NETWORK
             </Button>
+            <p className="section-help">
+              Live structure editing: drag nodes on the graph workspace; positions never change path
+              mathematics. Active plasticity runs auto-pause when you edit or damage the network.
+            </p>
+            <Field label="NEW NODE ID (OPTIONAL)">
+              <input
+                className="range-control"
+                type="text"
+                value={newNodeIdDraft}
+                maxLength={8}
+                placeholder="Auto"
+                disabled={workflowStep === WORKFLOW.baseline}
+                onChange={(event) => setNewNodeIdDraft(event.target.value.toUpperCase())}
+                aria-label="New node ID"
+              />
+            </Field>
+            <div className="button-stack damage-buttons graph-edit-buttons">
+              <Button
+                variant="outline"
+                size="sm"
+                className="action-button"
+                onClick={addGraphNode}
+                disabled={workflowStep === WORKFLOW.baseline}
+              >
+                <GitBranch size={14} /> ADD NODE
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                className="action-button"
+                onClick={removeSelectedGraphElement}
+                disabled={workflowStep === WORKFLOW.baseline || !selected?.id}
+              >
+                REMOVE SELECTED
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                className="action-button"
+                onClick={beginConnectFromSelected}
+                disabled={workflowStep === WORKFLOW.baseline || selected?.type !== "node"}
+              >
+                <Cable size={14} /> CONNECT
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                className="action-button"
+                onClick={resetManualLayout}
+                disabled={workflowStep === WORKFLOW.baseline}
+              >
+                RESET LAYOUT
+              </Button>
+            </div>
+            {selected?.type === "node" && selectedNode && (
+              <>
+                <Field label="NODE LABEL">
+                  <input
+                    key={selectedNode.id}
+                    className="range-control"
+                    type="text"
+                    defaultValue={selectedNode.name}
+                    disabled={busy}
+                    onBlur={(event) => {
+                      const label = event.target.value.trim();
+                      if (!label || label === selectedNode.name) return;
+                      mutateGraph(
+                        (next) => {
+                          next.getNode(selectedNode.id).name = label;
+                        },
+                        {
+                          title: "GRAPH · NODE LABEL",
+                          detail: `${selectedNode.id} label updated.`,
+                          tone: "normal",
+                        },
+                      );
+                    }}
+                    aria-label="Node label"
+                  />
+                </Field>
+                <Field label="NODE ROLE">
+                  <select
+                    value={selectedNode.role}
+                    disabled={busy}
+                    onChange={(event) => {
+                      const role = event.target.value;
+                      mutateGraph(
+                        (next) => {
+                          const node = next.getNode(selectedNode.id);
+                          node.role = role;
+                        },
+                        {
+                          title: "GRAPH · NODE ROLE",
+                          detail: `${selectedNode.id} role set to ${role}.`,
+                          tone: "normal",
+                        },
+                      );
+                    }}
+                    aria-label="Node role"
+                  >
+                    <option value="Source">Source</option>
+                    <option value="Target">Target</option>
+                    <option value="Intermediate">Intermediate</option>
+                  </select>
+                </Field>
+              </>
+            )}
+            <Field label="EDGE WEIGHT (SELECTED CONNECTION)">
+              <input
+                className="range-control"
+                type="number"
+                min={0}
+                max={1}
+                step={0.01}
+                value={edgeWeightDraft}
+                disabled={busy || selected?.type !== "edge"}
+                onChange={(event) => setEdgeWeightDraft(Number(event.target.value))}
+                aria-label="Selected edge weight"
+              />
+            </Field>
+            <Button
+              variant="outline"
+              size="sm"
+              className="action-button"
+              onClick={applyEdgeWeightDraft}
+              disabled={busy || selected?.type !== "edge"}
+            >
+              APPLY WEIGHT
+            </Button>
             {analysisReport && (
               <DisruptionAnalysisReport report={analysisReport} source={source} target={target} />
             )}
@@ -1165,7 +1623,12 @@ export function Simulator() {
               target={target}
               selected={selected}
               onSelect={onSelect}
-              layoutKey={networkSize}
+              layoutKey={`${networkSize}-${layoutEpoch}`}
+              nodePositions={nodePositions}
+              onNodePositionChange={handleNodePositionChange}
+              connectFromNodeId={connectFromNodeId}
+              presentationToken={pathPresentationToken}
+              onPathWalkComplete={handlePathWalkComplete}
               currentEdgeIds={
                 workflowStep === WORKFLOW.adapting ||
                 workflowStep === WORKFLOW.evaluated ||
@@ -1178,6 +1641,8 @@ export function Simulator() {
                 iteration,
                 maxIterations: MAX_ITERATIONS,
                 isRunning,
+                isPaused,
+                damageFreeRouting: plasticityDamageFreeRouting,
               }}
             />
             <div className="graph-legend graph-legend-experience">

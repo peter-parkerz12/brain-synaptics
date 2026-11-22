@@ -113,6 +113,26 @@ export class WeightedGraph {
     edge.weight = 0;
   }
 
+  /** Removes a node and incident edges from the authoritative topology (not damage semantics). */
+  deleteNodeStructural(nodeId) {
+    if (!this.nodes.has(nodeId)) throw new Error(`Node ${nodeId} was not found.`);
+    const incident = [...(this.adjacency.get(nodeId) ?? [])];
+    for (const edgeId of incident) this.deleteEdgeStructural(edgeId);
+    this.nodes.delete(nodeId);
+    this.adjacency.delete(nodeId);
+    return this;
+  }
+
+  /** Removes an edge from the authoritative topology (not damage semantics). */
+  deleteEdgeStructural(edgeId) {
+    const edge = this.edges.get(edgeId);
+    if (!edge) throw new Error(`Edge ${edgeId} was not found.`);
+    this.adjacency.get(edge.source)?.delete(edgeId);
+    this.adjacency.get(edge.target)?.delete(edgeId);
+    this.edges.delete(edgeId);
+    return this;
+  }
+
   updateEdgeWeight(id, weight) {
     const edge = this.getEdge(id);
     if (!edge) throw new Error(`Edge ${id} was not found.`);

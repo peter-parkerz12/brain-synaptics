@@ -69,11 +69,17 @@ export function buildGraphVisualContext({
   maxIterations,
   isRunning,
   animationEnabled,
+  pathWalk = null,
 }) {
   const activeSet = new Set(activeRouteEdgeIds);
+  const walkActive = Boolean(pathWalk?.inProgress);
+  const walkDoneEdges = pathWalk?.completedEdges ?? new Set();
+  const walkDoneNodes = pathWalk?.completedNodes ?? new Set();
   const adaptationComplete =
     workflowStep === WORKFLOW.evaluated || (!isRunning && iteration > 0);
   const adapting = isRunning || workflowStep === WORKFLOW.adapting;
+  const walkGatesRecruitment =
+    adapting && (walkActive || walkDoneEdges.size > 0 || walkDoneNodes.size > 0);
 
   const edges = {};
   for (const edge of graph.edges.values()) {
@@ -90,6 +96,16 @@ export function buildGraphVisualContext({
       role = "damaged";
     } else if (edge.damageSeverity > 0) {
       role = "damaged";
+    } else if (walkGatesRecruitment && onActiveRoute) {
+      if (walkDoneEdges.has(edge.id)) {
+        role = "recruited";
+        const strength = edgeStrengthProgress(edge);
+        const iterTier = adaptationGreenTier(iteration, maxIterations, { onRoute: true });
+        recruitTier = Math.min(4, Math.max(iterTier, Math.floor(strength * 4)));
+      } else {
+        role = "neutral";
+        recruitTier = -1;
+      }
     } else if (onActiveRoute && adapting) {
       role = "recruited";
       const strength = edgeStrengthProgress(edge);
@@ -103,7 +119,13 @@ export function buildGraphVisualContext({
       role,
       recruitTier,
       strength: edgeStrengthProgress(edge),
-      animate: Boolean(animationEnabled && onActiveRoute && adapting),
+      animate: Boolean(
+        animationEnabled &&
+          onActiveRoute &&
+          adapting &&
+          !walkActive &&
+          walkDoneEdges.has(edge.id),
+      ),
     };
   }
 

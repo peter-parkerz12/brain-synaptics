@@ -117,8 +117,9 @@ export function canConfigureNetwork(workflowStep, busy) {
   return !busy && workflowStep === WORKFLOW.baseline;
 }
 
-export function canApplyDamage(_workflowStep, busy) {
-  return !busy;
+export function canApplyDamage(workflowStep, busy) {
+  if (workflowStep === WORKFLOW.baseline) return !busy;
+  return true;
 }
 
 export function canRestore(workflowStep, busy) {

@@ -5,12 +5,25 @@ import { NO_ALTERNATIVE_PLASTICITY_MESSAGE } from "@/simulation/plasticity-simul
 import { WeightedGraph, applyNodeDamage, dijkstra } from "@/simulation/graph.js";
 
 vi.mock("cytoscape", () => {
-  const emptyCollection = { forEach() {}, length: 0 };
+  const emptyCollection = {
+    forEach() {},
+    grabify() {
+      return this;
+    },
+    removeClass() {
+      return this;
+    },
+    length: 0,
+  };
   return {
     default: () => ({
       on() {
         return this;
       },
+      off() {
+        return this;
+      },
+      destroyed: () => false,
       destroy() {},
       batch(callback) {
         callback();
@@ -23,15 +36,26 @@ vi.mock("cytoscape", () => {
       getElementById() {
         return {
           empty: () => true,
+          grabbed: () => false,
+          addClass() {},
           classes() {},
           data() {},
           position() {},
+          style() {},
+          animation() {
+            return { play() {} };
+          },
         };
+      },
+      edges() {
+        return emptyCollection;
       },
       add() {},
       resize() {},
       fit() {},
       scratch() {},
+      zoom: () => 1,
+      pan: () => ({ x: 0, y: 0 }),
     }),
   };
 });
@@ -133,7 +157,7 @@ describe("simulator controls", () => {
     fireEvent.click(screen.getByRole("button", { name: /Pause plasticity simulation/i }));
     fireEvent.change(screen.getByLabelText("Select element to damage"), { target: { value: "E-F" } });
     fireEvent.click(screen.getByRole("button", { name: /DAMAGE SELECTED/i }));
-    expect(document.querySelector(".state-chip-technical")).toHaveTextContent("S1 · DAMAGED");
+    expect(document.querySelector(".state-chip-technical")).toHaveTextContent("S3 · ADAPTING");
   });
 
   it("surveys routing after trauma preset without skipping the analysis step", () => {
