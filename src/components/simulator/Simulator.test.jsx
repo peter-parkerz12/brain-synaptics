@@ -106,6 +106,28 @@ describe("simulator controls", () => {
     expect(document.querySelector(".state-chip-technical")).toHaveTextContent("S0 · BASELINE");
   });
 
+  it("opens and closes the How to Use popover without changing the simulator workflow", () => {
+    const before = document.querySelector(".state-chip-technical")?.textContent;
+    fireEvent.click(screen.getByRole("button", { name: /How to Use.*Open the simulator guide/i }));
+    expect(screen.getAllByRole("heading", { name: "How to Use the Simulator" }).length).toBeGreaterThan(0);
+    fireEvent.click(screen.getByRole("button", { name: /Close How to Use guide/i }));
+    expect(document.querySelector(".state-chip-technical")?.textContent).toBe(before);
+  });
+
+  it("dismisses the How to Use popover with Escape", () => {
+    fireEvent.click(screen.getByRole("button", { name: /How to Use.*Open the simulator guide/i }));
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByText("QUICK GUIDE")).not.toBeInTheDocument();
+  });
+
+  it("navigates from the popover to a guide section with valid targets", () => {
+    fireEvent.click(screen.getByRole("button", { name: /How to Use.*Open the simulator guide/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Open Full Guide/i }));
+    expect(document.querySelector("#full-guide")).toBeInTheDocument();
+    expect(document.querySelector("#guide-introduction")).toBeInTheDocument();
+    expect(document.querySelectorAll(".how-to-toc a")).toHaveLength(13);
+  });
+
   it("keeps selection, damage target, and inspector on the same element", () => {
     fireEvent.keyDown(screen.getByRole("application"), { key: "ArrowRight" });
     expect(screen.getByText("NODE · B")).toBeInTheDocument();

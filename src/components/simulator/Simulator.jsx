@@ -23,6 +23,10 @@ import {
 } from "@/simulation/graph-editing.js";
 import { HistoryCharts } from "@/components/simulator/HistoryCharts.jsx";
 import {
+  HowToGuideSection,
+  HowToGuideTrigger,
+} from "@/components/simulator/HowToGuide.jsx";
+import {
   SIMPLE_PATH_LIMIT,
   WeightedGraph,
   adaptationStep,
@@ -1084,6 +1088,7 @@ export function Simulator() {
           <span className="state-chip state-chip-technical" title="Internal workflow state">
             {phase}
           </span>
+          <HowToGuideTrigger />
           <Button size="sm" variant="outline" onClick={reset} aria-label="Reset simulation">
             <RotateCcw size={14} /> RESET SIMULATION
           </Button>
@@ -1992,9 +1997,10 @@ export function Simulator() {
         <div className="record-footnote">
           STATE · {phase} <i /> ITERATION {String(iteration).padStart(2, "0")} <i /> SIMULATED
           NETWORK PERFORMANCE: {metrics.performance.toFixed(3)}{" "}
-          <span>· ZERO VALUES ARE RETAINED AS DISRUPTED CONNECTION RECORDS</span>
+          <span>· ZERO VALUES ARE RETAINED AS DISRUPTED CONNECTIONS</span>
         </div>
       </section>
+      <HowToGuideSection />
       <footer className="app-footer">
         <span>
           NEUROPLASTICITY SIMULATOR <i /> SYNTHETIC MODEL ONLY
@@ -2121,6 +2127,7 @@ function DisruptionAnalysisReport({ report, source, target }) {
             </div>
           )}
           <div className="result-subtext">
+
             BFS {report.bfs.reachable ? `${report.bfs.edgeCount} hops` : "unreachable"} · DFS{" "}
             {report.dfsPaths.length} simple route{report.dfsPaths.length === 1 ? "" : "s"}
           </div>
